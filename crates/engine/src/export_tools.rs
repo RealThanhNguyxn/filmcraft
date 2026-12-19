@@ -699,6 +699,14 @@ fn start_export(s: &mut Session, project: Arc<Project>, seq: ItemId, settings: E
     Ok(id)
 }
 
+/// Error recorded on a finished job, if it failed.
+pub(crate) fn job_error(s: &Session, id: u64) -> Option<String> {
+    s.jobs.iter().find(|j| j.id == id).and_then(|j| match &*j.result.lock().unwrap_or_else(|e| e.into_inner()) {
+        Some(Err(e)) => Some(e.clone()),
+        _ => None,
+    })
+}
+
 /// Last-resort guard for a background job body (export, previews, proxies, …): a panic marks the
 /// job failed with an error instead of killing its thread and leaving the job "running" forever.
 /// The panic hook has already logged where it happened.
@@ -1421,6 +1429,14 @@ fn quick(s: &mut Session, p: &Value) -> Result<Value> {
     s.export_queue.quick_preset = Some(used.clone());
     let mut out = json!({"job": id, "preset": used, "warnings": warnings});
     output_json(&mut out, &path, files);
+    if wait && let Some(j) = s.jobs.iter().find(|j| j.id == id) {
+        let v = j.to_json();
+        if let Some(e) = v["result"]["error"].as_str() {
+            return Err(EngineError::Other(format!("export failed: {e}")));
+        }
+        out["result"] = v["result"].clone();
+        out["offlineMedia"] = offline_media_json(s, id);
+    }
     Ok(out)
 }
 

@@ -142,3 +142,89 @@ fn a_read_anew_whose_thread_is_refused_fails() {
     assert!(t.pending_reads.is_empty(), "the job left the pending list");
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn assert_waited_failure(s: &mut Session, cmd: &str, params: Value) {
+    let before = s.jobs.len();
+    let e = s.execute(cmd, params).expect_err("waited job failure must fail the command").to_string();
+    let listed = s.execute("jobs.list", json!({})).unwrap();
+    let new = &listed.as_array().unwrap()[before..];
+    assert_eq!(new.len(), 1, "{cmd} listed one job: {listed}");
+    let why = new[0]["result"]["error"].as_str().unwrap_or_else(|| panic!("the job failed: {}", new[0]));
+    assert!(e.contains(why), "{cmd} error should include the job's reason: {e} / {}", new[0]);
+}
+
+#[test]
+fn waited_quick_export_returns_error_when_job_fails() {
+    let mut s = demo();
+    let root = tmp_dir("waited-fail-quick-export");
+    let blocker = root.join("not-a-dir");
+    std::fs::write(&blocker, b"x").unwrap();
+    assert_waited_failure(
+        &mut s,
+        "export.quick",
+        json!({
+            "preset": "Waveform Audio 48 kHz 16-bit",
+            "path": blocker.join("out.wav").to_string_lossy(),
+            "startSeconds": 0,
+            "endSeconds": 0.1,
+            "wait": true
+        }),
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn waited_project_manager_returns_error_when_job_fails() {
+    let root = tmp_dir("waited-fail-project-manager");
+    let a = root.join("a.mov");
+    make_movie(&a, DemoScene::Aurora, 64, 36, 6);
+    let (mut s, _, _) = session_with(&[&a]);
+    std::fs::remove_file(&a).unwrap();
+    assert_waited_failure(&mut s, "file.projectManager", json!({"destination": root.join("Collected").to_string_lossy(), "wait": true}));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn waited_proxy_job_returns_error_when_job_fails() {
+    let root = tmp_dir("waited-fail-proxies");
+    let a = root.join("a.mov");
+    make_movie(&a, DemoScene::Aurora, 64, 36, 6);
+    let (mut s, items, _) = session_with(&[&a]);
+    std::fs::remove_file(&a).unwrap();
+    assert_waited_failure(&mut s, "media.createProxies", json!({"items": [items[0].0], "wait": true}));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn waited_narration_spawn_returns_error_when_job_fails() {
+    let mut s = Session::default();
+    let job = crate::narration::new_job(&mut s, "Test TTS".into());
+    let (prog, res) = (job.progress.clone(), job.result.clone());
+    let e = crate::narration::spawn(&mut s, job, true, "filmcraft-tts-test", move || {
+        crate::narration::finish(&prog, &res, Err("voice model missing".into()), web_time::Instant::now());
+    })
+    .expect_err("waited narration job failure must return Err")
+    .to_string();
+    assert!(e.contains("voice model missing"), "unexpected error: {e}");
+}
+
+#[cfg(unix)]
+#[test]
+fn waited_preview_renders_return_error_when_job_fails() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut s = demo();
+    let root = tmp_dir("waited-fail-previews");
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let unwritable = std::fs::File::create(root.join("probe")).is_err();
+    if !unwritable {
+        let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::remove_dir_all(&root);
+        return;
+    }
+    s.previews.set_dir(Some(root.clone()));
+    assert_waited_failure(&mut s, "sequence.renderInToOut", json!({"wait": true}));
+    assert_waited_failure(&mut s, "sequence.renderAudio", json!({"wait": true}));
+    let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755));
+    let _ = std::fs::remove_dir_all(&root);
+}
